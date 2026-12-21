@@ -12,6 +12,81 @@ import serverless from 'serverless-http'
 // @ts-ignore
 import { config } from './.next/required-server-files.json'
 
+type PrerenderRoute = {
+  dataRoute: string | null
+  initialRevalidateSeconds: number | false
+}
+
+type PrerenderDynamicRoute = {
+  dataRoute?: string | null
+  dataRouteRegex?: string | null
+  fallback?: string | boolean | null
+}
+
+type PrerenderManifest = {
+  routes?: Record<string, PrerenderRoute>
+  dynamicRoutes?: Record<string, PrerenderDynamicRoute>
+}
+
+const showDebugLogs = process.env.SHOW_DEBUG_LOGS === 'true'
+
+const basePath = ((config as NextConfig).basePath ?? '').replace(/\/$/, '')
+
+const stripBasePath = (rawPath: string) =>
+  basePath && rawPath.startsWith(basePath + '/')
+    ? rawPath.slice(basePath.length)
+    : rawPath
+
+const normalizeDataPath = (p: string) => {
+  try {
+    return decodeURIComponent(p)
+  } catch {
+    return p
+  }
+}
+
+const staticDataFiles = new Map<string, string>()
+const isrDataRoutes = new Set<string>()
+const fallbackDataRouteRegexes: RegExp[] = []
+
+try {
+  const manifest: PrerenderManifest = require('./.next/prerender-manifest.json')
+
+  for (const { dataRoute, initialRevalidateSeconds } of Object.values(
+    manifest.routes ?? {},
+  )) {
+    if (!dataRoute) continue
+    const file = /^\/_next\/data\/[^/]+\/(.+\.json)$/.exec(dataRoute)?.[1]
+    if (!file) continue
+
+    const normalizedRoute = normalizeDataPath(dataRoute)
+    if (initialRevalidateSeconds === false) {
+      staticDataFiles.set(
+        normalizedRoute,
+        './.next/server/pages/' + normalizeDataPath(file),
+      )
+    } else {
+      isrDataRoutes.add(normalizedRoute)
+    }
+  }
+
+  for (const { dataRoute, dataRouteRegex, fallback } of Object.values(
+    manifest.dynamicRoutes ?? {},
+  )) {
+    if (
+      fallback === false ||
+      !dataRouteRegex ||
+      (dataRoute && !dataRoute.startsWith('/_next/data/'))
+    ) {
+      continue
+    }
+    fallbackDataRouteRegexes.push(new RegExp(dataRouteRegex))
+  }
+} catch (err) {
+  showDebugLogs &&
+    console.debug('Failed to load ./.next/prerender-manifest.json:', err)
+}
+
 type ParsedEvent = APIGatewayProxyEventV2 & { path: string }
 
 const imageTypes = process.env.CUSTOM_IMAGE_TYPES?.split(',') ?? [
@@ -24,12 +99,23 @@ const imageTypes = process.env.CUSTOM_IMAGE_TYPES?.split(',') ?? [
   'svg',
 ]
 
-const showDebugLogs = process.env.SHOW_DEBUG_LOGS === 'true'
-
 // Check if the custom server-side props handler should be used.
-const useCustomServerSidePropsHandler = (path: string) =>
-  process.env.DEFAULT_SS_PROPS_HANDLER !== 'true' &&
-  path.includes('/_next/data/')
+const useCustomServerSidePropsHandler = (rawPath: string) => {
+  if (process.env.DEFAULT_SS_PROPS_HANDLER === 'true') return false
+  const dataPath = stripBasePath(rawPath)
+  if (!dataPath.startsWith('/_next/data/')) return false
+
+  const normalizedPath = normalizeDataPath(dataPath)
+  if (staticDataFiles.has(normalizedPath)) return true
+  if (
+    isrDataRoutes.has(normalizedPath) ||
+    fallbackDataRouteRegexes.some(regex => regex.test(dataPath))
+  ) {
+    return false
+  }
+
+  return true
+}
 
 const parseCookies = (cookies: string[] = []) => {
   const parsedCookies: Record<string, string> = {}
@@ -207,9 +293,19 @@ const loadProps = async (importPath: string) => {
  * serialized into a JSON string before being returned.
  */
 const getProps = async (event: ParsedEvent) => {
+  const dataPath = stripBasePath(event.rawPath)
+  const file = staticDataFiles.get(normalizeDataPath(dataPath))
+  if (file) {
+    return {
+      statusCode: 200,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      body: JSON.stringify(require(file)),
+    }
+  }
+
   const routePath =
     '/' +
-    event.rawPath
+    dataPath
       .replace('/_next/data/', '')
       .split('/')
       .slice(1)
@@ -225,9 +321,9 @@ const getProps = async (event: ParsedEvent) => {
    * the server-side rendering logic dynamically based on the requested URL path.
    */
   const { getServerSideProps, params } = await loadProps(path)
-  if (getServerSideProps === null) {
+  if (typeof getServerSideProps !== 'function') {
     return {
-      statusCode: 500,
+      statusCode: 404,
       body: JSON.stringify({ notFound: true }),
     }
   }
