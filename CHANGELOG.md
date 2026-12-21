@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 <!--  -->
 <!-- ## [Unreleased] -->
 
+## [v3.4.0] - 2026-12-21
+
+- Improve data route handling in serverless handler
+
 ## [v3.3.1] - 2026-10-27
 
 - Upgrade `sharp` to v0.35.5

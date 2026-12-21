@@ -11,7 +11,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
-var _a, _b;
+var _a, _b, _c, _d, _e, _f;
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.handler = void 0;
 const fs_1 = __importDefault(require("fs"));
@@ -20,7 +20,52 @@ const next_server_1 = __importDefault(require("next/dist/server/next-server"));
 const serverless_http_1 = __importDefault(require("serverless-http"));
 // @ts-ignore
 const required_server_files_json_1 = require("./.next/required-server-files.json");
-const imageTypes = (_b = (_a = process.env.CUSTOM_IMAGE_TYPES) === null || _a === void 0 ? void 0 : _a.split(',')) !== null && _b !== void 0 ? _b : [
+const showDebugLogs = process.env.SHOW_DEBUG_LOGS === 'true';
+const basePath = ((_a = required_server_files_json_1.config.basePath) !== null && _a !== void 0 ? _a : '').replace(/\/$/, '');
+const stripBasePath = (rawPath) => basePath && rawPath.startsWith(basePath + '/')
+    ? rawPath.slice(basePath.length)
+    : rawPath;
+const normalizeDataPath = (p) => {
+    try {
+        return decodeURIComponent(p);
+    }
+    catch (_a) {
+        return p;
+    }
+};
+const staticDataFiles = new Map();
+const isrDataRoutes = new Set();
+const fallbackDataRouteRegexes = [];
+try {
+    const manifest = require('./.next/prerender-manifest.json');
+    for (const { dataRoute, initialRevalidateSeconds } of Object.values((_b = manifest.routes) !== null && _b !== void 0 ? _b : {})) {
+        if (!dataRoute)
+            continue;
+        const file = (_c = /^\/_next\/data\/[^/]+\/(.+\.json)$/.exec(dataRoute)) === null || _c === void 0 ? void 0 : _c[1];
+        if (!file)
+            continue;
+        const normalizedRoute = normalizeDataPath(dataRoute);
+        if (initialRevalidateSeconds === false) {
+            staticDataFiles.set(normalizedRoute, './.next/server/pages/' + normalizeDataPath(file));
+        }
+        else {
+            isrDataRoutes.add(normalizedRoute);
+        }
+    }
+    for (const { dataRoute, dataRouteRegex, fallback } of Object.values((_d = manifest.dynamicRoutes) !== null && _d !== void 0 ? _d : {})) {
+        if (fallback === false ||
+            !dataRouteRegex ||
+            (dataRoute && !dataRoute.startsWith('/_next/data/'))) {
+            continue;
+        }
+        fallbackDataRouteRegexes.push(new RegExp(dataRouteRegex));
+    }
+}
+catch (err) {
+    showDebugLogs &&
+        console.debug('Failed to load ./.next/prerender-manifest.json:', err);
+}
+const imageTypes = (_f = (_e = process.env.CUSTOM_IMAGE_TYPES) === null || _e === void 0 ? void 0 : _e.split(',')) !== null && _f !== void 0 ? _f : [
     'webp',
     'jpeg',
     'jpg',
@@ -29,10 +74,22 @@ const imageTypes = (_b = (_a = process.env.CUSTOM_IMAGE_TYPES) === null || _a ==
     'ico',
     'svg',
 ];
-const showDebugLogs = process.env.SHOW_DEBUG_LOGS === 'true';
 // Check if the custom server-side props handler should be used.
-const useCustomServerSidePropsHandler = (path) => process.env.DEFAULT_SS_PROPS_HANDLER !== 'true' &&
-    path.includes('/_next/data/');
+const useCustomServerSidePropsHandler = (rawPath) => {
+    if (process.env.DEFAULT_SS_PROPS_HANDLER === 'true')
+        return false;
+    const dataPath = stripBasePath(rawPath);
+    if (!dataPath.startsWith('/_next/data/'))
+        return false;
+    const normalizedPath = normalizeDataPath(dataPath);
+    if (staticDataFiles.has(normalizedPath))
+        return true;
+    if (isrDataRoutes.has(normalizedPath) ||
+        fallbackDataRouteRegexes.some(regex => regex.test(dataPath))) {
+        return false;
+    }
+    return true;
+};
 const parseCookies = (cookies = []) => {
     const parsedCookies = {};
     for (const cookie of cookies) {
@@ -178,9 +235,18 @@ const loadProps = (importPath) => __awaiter(void 0, void 0, void 0, function* ()
  * serialized into a JSON string before being returned.
  */
 const getProps = (event) => __awaiter(void 0, void 0, void 0, function* () {
-    var _c, _d;
+    var _g, _h;
+    const dataPath = stripBasePath(event.rawPath);
+    const file = staticDataFiles.get(normalizeDataPath(dataPath));
+    if (file) {
+        return {
+            statusCode: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+            body: JSON.stringify(require(file)),
+        };
+    }
     const routePath = '/' +
-        event.rawPath
+        dataPath
             .replace('/_next/data/', '')
             .split('/')
             .slice(1)
@@ -195,23 +261,23 @@ const getProps = (event) => __awaiter(void 0, void 0, void 0, function* () {
      * the server-side rendering logic dynamically based on the requested URL path.
      */
     const { getServerSideProps, params } = yield loadProps(path);
-    if (getServerSideProps === null) {
+    if (typeof getServerSideProps !== 'function') {
         return {
-            statusCode: 500,
+            statusCode: 404,
             body: JSON.stringify({ notFound: true }),
         };
     }
     // Provide a custom server-side rendering context for the server-side rendering.
     const customSsrContext = {
         req: event,
-        query: (_c = event.queryStringParameters) !== null && _c !== void 0 ? _c : {},
+        query: (_g = event.queryStringParameters) !== null && _g !== void 0 ? _g : {},
         params,
         resolvedUrl,
     };
     showDebugLogs && console.debug({ customSsrContext });
     const customResponse = yield getServerSideProps(customSsrContext);
     showDebugLogs && console.debug({ customResponse });
-    const redirectDestination = (_d = customResponse.redirect) === null || _d === void 0 ? void 0 : _d.destination;
+    const redirectDestination = (_h = customResponse.redirect) === null || _h === void 0 ? void 0 : _h.destination;
     showDebugLogs && console.debug({ redirectDestination });
     // TODO: fix this
     if (redirectDestination) {
